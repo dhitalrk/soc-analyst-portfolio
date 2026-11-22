@@ -1,0 +1,120 @@
+# Triage Notes
+
+Alert investigations from my SOC lab, written the way I would document them in a ticketing system. Each one follows the same method:
+
+1. **What** fired? Read the rule and what it is designed to catch.
+2. **Who:** which user and host?
+3. **When:** timestamp, and does it line up with other activity?
+4. **Where:** file paths, registry keys, network addresses.
+5. **How:** process, parent process, command line, signature.
+6. **So what:** verdict (True Positive / False Positive / Benign True Positive) and next action.
+
+**Verdict definitions I use**
+- **True Positive:** the rule caught what it was meant to catch, and the activity is malicious.
+- **Benign True Positive:** the rule caught what it was meant to catch, but the activity is authorized or normal.
+- **False Positive:** the rule fired on activity it was not meant to catch, so the rule needs tuning.
+
+---
+
+## Ticket 001: PowerShell created an "executable" in a Windows folder
+
+| Field | Value |
+|---|---|
+| Rule | 92205 – Powershell process created an executable file in Windows root folder |
+| Level | 9 (medium) |
+| Host | WS-FIN-01 (10.0.50.20) |
+| Time | 2026-11-18 10:50:27 ET (15:50:27 UTC) |
+
+**Evidence**
+- Process: `powershell.exe`
+- User: `NT AUTHORITY\SYSTEM`
+- File created: `C:\Windows\SystemTemp\PSScriptPolicyTest_wka5ym0r.mcb.ps1`
+
+**Analysis**
+- The user was **SYSTEM**, not my interactive account, so this came from a Windows service, not from a person typing commands.
+- The timestamp matches the moment I restarted the Wazuh agent service (`Restart-Service WazuhSvc`) during authorized configuration. The agent runs as SYSTEM.
+- `PSScriptPolicyTest_*.ps1` files are created automatically when PowerShell starts, to test script-execution policy. This is well-known, harmless behavior.
+- The rule treats any `.ps1` file as an executable, which makes it broader than its intent (catching malware dropped into Windows folders).
+
+**Verdict:** False Positive
+**Action:** Closed. Recommend tuning rule 92205 to exclude `PSScriptPolicyTest_*.ps1` files.
+**Lesson:** Every field must fit the story. My first assumption ("I ran it") was contradicted by the user field (SYSTEM), and checking it led to the real cause.
+
+---
+
+## Ticket 002: 24 new services created in the registry
+
+| Field | Value |
+|---|---|
+| Rule | 92307 – Evidence of new service creation found in registry |
+| Level | 3 (low) |
+| Count | 24 alerts |
+| Host | WS-FIN-01 (10.0.50.20) |
+| Time | 2026-11-19 11:04:42 ET |
+
+**Evidence**
+- Registry path: `HKLM\System\CurrentControlSet\Services\<name>_634424\ImagePath`
+- Every service name ended with the same suffix, `_634424` (examples: `WpnUserService_634424`, `UnistoreSvc_634424`, `UserDataSvc_634424`).
+- Every ImagePath pointed to the genuine `C:\Windows\System32\svchost.exe`.
+- On the endpoint, `Get-Service -Name "*_634424"` returned exactly 24 services, all with standard Windows display names (Clipboard, Push Notifications, Contact Data, and others). 5 were running and 19 stopped.
+- I confirmed I had logged on to WS-FIN-01 at about 11:04 AM.
+
+**Analysis**
+- These are Windows **per-user services**. Windows creates a copy of them for each logon session and adds a session suffix to the name.
+- Creating services is a known persistence technique (MITRE ATT&CK T1543.003), so the rule is useful. In this case, the names, paths, and timing all match a normal logon.
+
+**Verdict:** Benign True Positive (the rule worked as designed, and the activity is expected)
+**Action:** Closed. No tuning needed.
+
+---
+
+## Ticket 003: "Suspicious Process – taskhost.exe" (high severity)
+
+| Field | Value |
+|---|---|
+| Rule | 61634 – Sysmon - Suspicious Process - taskhost.exe |
+| Level | 12 (high) |
+| MITRE ATT&CK | T1055 – Process Injection |
+| Host | WS-FIN-01 (10.0.50.20) |
+| Time | 2026-11-19 11:04:44 ET (2 seconds after my logon) |
+
+**Evidence**
+- Image: `C:\Windows\System32\backgroundTaskHost.exe`
+- Command line: `"C:\WINDOWS\system32\backgroundTaskHost.exe" -ServerName:App.AppX...` (a standard Windows Store-app background task)
+- User: `WS-FIN-01\analyst`
+- Parent image: `-` (not captured by Sysmon)
+- Signature (`Get-AuthenticodeSignature`): **Valid**, signed by Microsoft Windows
+
+**Rule analysis** (read from `/var/ossec/ruleset/rules/0595-win-sysmon_rules.xml`)
+- Rule 61634 has a single condition: the process image **contains** the text `taskhost.exe`. It does not check the folder or the full file name.
+- `backgroundTaskHost.exe` contains that text, so it matched even though it is a different program.
+- Child rule 61635 (level 0) cancels the alert when the parent is `services.exe` or `svchost.exe`. Because Sysmon did not record a parent, the exception could not apply and the alert stayed at level 12.
+
+**Rule intent**
+The description, the MITRE tag (process injection), and the exception rule together show that the rule is meant to catch the real `taskhost.exe` launched by an unusual parent. That is not what happened here.
+
+**Verdict:** False Positive
+**Action:** Closed.
+**Recommendation:** Change rule 61634 to match the exact file name at the end of the path, for example `\\System32\\taskhostw?\.exe$`, so `backgroundTaskHost.exe` no longer matches, while a real taskhost with a bad parent, or a fake taskhost in the wrong folder, is still detected.
+
+---
+
+## Practice scenario: masquerading (written exercise)
+
+**Scenario:** Rule 92205 fires again, but this time the user is `WS-FIN-01\analyst`, the process is `powershell.exe`, and the file is `C:\Windows\svch0st.exe`.
+
+**Red flags**
+- `svch0st` uses a zero instead of the letter "o", imitating the real `svchost.exe` (MITRE ATT&CK T1036, Masquerading).
+- The real `svchost.exe` lives only in `C:\Windows\System32\`, not in `C:\Windows\`.
+- PowerShell dropping an `.exe` is a common malware delivery pattern.
+- The user is a normal interactive account, not a Windows service.
+
+**Likely verdict:** True Positive until proven otherwise.
+
+**Next steps**
+1. Check the process tree: what launched PowerShell (Sysmon Event 1 `ParentImage`) and with what command line? A parent of Word or Outlook suggests phishing.
+2. Check whether `svch0st.exe` actually ran (its own Sysmon Event 1).
+3. Check for network connections from it (Sysmon Event 3), which could indicate command-and-control.
+4. Look up the file hash on VirusTotal.
+5. Escalate to Tier 2 with the evidence and follow the playbook (host isolation is often next).
+6. Do not delete the file. It is evidence.
