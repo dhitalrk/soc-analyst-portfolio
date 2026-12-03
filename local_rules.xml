@@ -1,0 +1,41 @@
+<!-- Custom Wazuh rules from my SOC lab (/var/ossec/etc/rules/local_rules.xml) -->
+<!-- Note: Wazuh stores Windows paths with doubled backslashes, so full-path matches use \\+ -->
+
+<group name="local,sysmon,">
+
+  <!-- 100100: practice rule. Alert when Notepad starts, showing its parent. -->
+  <rule id="100100" level="5">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\notepad\.exe$</field>
+    <description>Lab: Notepad started by $(win.eventdata.parentImage)</description>
+  </rule>
+
+  <!-- 100101: Office application starting a command shell (malicious document pattern). -->
+  <rule id="100101" level="12">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\(winword|excel|powerpnt|outlook)\.exe$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(powershell|pwsh|cmd)\.exe$</field>
+    <description>Office app $(win.eventdata.parentImage) started shell $(win.eventdata.image)</description>
+    <mitre><id>T1204.002</id></mitre>
+  </rule>
+
+  <!-- 100102: masquerading. Named like an Office app, but its built-in name is not. -->
+  <rule id="100102" level="12">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(winword|excel|powerpnt|outlook)\.exe$</field>
+    <field name="win.eventdata.originalFileName" type="pcre2" negate="yes">(?i)^(winword|excel|powerpnt|outlook)\.exe$</field>
+    <description>Masquerading: $(win.eventdata.image) is really $(win.eventdata.originalFileName)</description>
+    <mitre><id>T1036.003</id></mitre>
+  </rule>
+
+  <!-- 100103: narrow exception for the normal hourly sdbinst run (see Ticket 005). -->
+  <rule id="100103" level="0">
+    <if_sid>92058</if_sid>
+    <field name="win.eventdata.image" type="pcre2">(?i)^C:\\+Windows\\+System32\\+sdbinst\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)^C:\\+Windows\\+System32\\+sdbinst\.exe -m -bg\s*$</field>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)^C:\\+Windows\\+System32\\+svchost\.exe$</field>
+    <field name="win.eventdata.user" type="pcre2">(?i)^NT AUTHORITY\\+SYSTEM$</field>
+    <description>Benign: Windows sdbinst -m -bg hourly run, suppressed</description>
+  </rule>
+
+</group>

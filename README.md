@@ -11,7 +11,9 @@ A hands-on Security Operations Center (SOC) lab that I designed, built, and use 
 | File | What it covers |
 |---|---|
 | [lab-architecture.md](lab-architecture.md) | Network design, virtual machines, logging pipeline, and the design decisions I made (and why) |
-| [triage-notes.md](triage-notes.md) | Real alert investigations from my lab, written as SOC ticket notes |
+| [triage-notes.md](triage-notes.md) | Real alert investigations from my lab, written as SOC ticket notes (Tickets 001–006) |
+| [detection-rules.md](detection-rules.md) | Custom Wazuh detection rules I wrote, how I tested them, and what I learned |
+| [detections/local_rules.xml](detections/local_rules.xml) | The rule file itself |
 | [glossary.md](glossary.md) | Security terms I use in this repo, in plain English |
 
 ---
@@ -43,6 +45,13 @@ A hands-on Security Operations Center (SOC) lab that I designed, built, and use 
 - Classifying alerts as True Positive, False Positive, or Benign True Positive
 - Writing ticket-style investigation notes with evidence, verdict, and recommendations
 - Reading Wazuh detection rules (conditions, parent/child exception rules, MITRE ATT&CK tags) to find the root cause of noisy alerts
+- Full incident lifecycle on a simulated unauthorized admin account: detect, contain, collect evidence, eradicate, verify
+- Investigating log gaps and converting UTC timestamps across days
+
+**Detection engineering**
+- Writing custom Wazuh rules on Sysmon process events (parent/child process, masquerading via `OriginalFileName`)
+- Writing narrow exception rules to reduce alert fatigue without hiding attacks
+- Testing rules safely: syntax check, simulation, and verification at both the endpoint and the SIEM
 
 **Endpoint visibility**
 - Windows advanced audit policy: process creation with command lines (4688), logons (4624/4625/4672), account and group changes (4720/4732)
@@ -63,7 +72,7 @@ A hands-on Security Operations Center (SOC) lab that I designed, built, and use 
 This lab supports a 12-week SOC analyst training plan.
 
 - [x] **Week 0:** Build the lab (SIEM, monitored endpoint, attacker, isolated network)
-- [ ] Week 1: SOC fundamentals, ticketing, Windows and Linux log analysis
+- [x] Week 1: SOC fundamentals, ticketing, Windows Security log analysis, incident response basics
 - [ ] Week 2: Network traffic analysis (Wireshark, Zeek, Suricata)
 - [ ] Week 3: SIEM operations and custom detection rules
 - [ ] Week 4: Endpoint visibility with Sysmon (Boss Fight #1)

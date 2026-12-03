@@ -118,3 +118,77 @@ The description, the MITRE tag (process injection), and the exception rule toget
 4. Look up the file hash on VirusTotal.
 5. Escalate to Tier 2 with the evidence and follow the playbook (host isolation is often next).
 6. Do not delete the file. It is evidence.
+
+---
+
+## Ticket 004: High-severity alert cluster during a lab session
+
+| Field | Value |
+|---|---|
+| Host | WS-FIN-01 (10.0.50.20) |
+| Time | 2026-11-26, 09:06 to 09:36 ET |
+| Alerts | 61632 (level 12), 92213 (level 15), 91823 (level 14), 60204 (level 10) |
+
+**Context gathered first:** the user (me) confirmed they connected remotely to the host from a Mac, started the lab at about 09:06, and ran a brute-force simulation at about 09:36. Nothing else was run.
+
+| Time | Rule | Alert | Evidence | Verdict |
+|---|---|---|---|---|
+| 09:06 | 61632 (12) | Suspicious process smss.exe | Matches a new logon session on WS-FIN-01 at the start of the lab. smss.exe (Session Manager) creates sessions. | Benign |
+| 09:18 | 92213 (15) | Executable dropped in folder commonly used by malware | File `__PSScriptPolicyTest_*.ps1` in the analyst Temp folder, created by `C:\Windows\System32\sdiagnhost.exe` (Windows troubleshooter host) as `analyst`. PowerShell creates this test file every time it starts. | Benign True Positive |
+| 09:18 | 91823 (14) | PowerShell "Invoke-Command" | No script path (code ran in memory), so I read `scriptBlockText`: Microsoft's troubleshooter wrapper that *restricts* Invoke-Expression, with a Microsoft help URL and no encoded commands or downloads. The rule matched the text `InvokeCommand` inside `$ExecutionContext.InvokeCommand`. | False Positive |
+| 09:36 | 60204 (10) | Multiple Windows logon failures | 10 failed logons against `support01`, generated on purpose as a brute-force simulation. | True Positive (authorized test) |
+
+**Action:** Closed. Recommend tuning rule 91823 so it does not fire on `$ExecutionContext.InvokeCommand`. Rule 92058 (Application Compatibility Database) was left open and resolved in Ticket 005.
+**Lesson:** sdiagnhost.exe is normally harmless, but it has been abused before (the 2022 "Follina" attack), so the deciding evidence was the script content, not the process name.
+
+---
+
+## Ticket 005: Rule 92058 "Application Compatibility Database launched" firing every hour
+
+| Field | Value |
+|---|---|
+| Rule | 92058 – Application Compatibility Database launched |
+| Level | 12 (high) |
+| Count | 14 alerts over 7 days, then 24 per day |
+| Host | WS-FIN-01 (10.0.50.20) |
+| Dates | 2026-11-25 to 2026-12-03 |
+
+**Evidence**
+- Alerts came exactly one hour apart, at the same second each time, so the activity was automated, not a person.
+- Image `C:\Windows\System32\sdbinst.exe`, command line `sdbinst.exe -m -bg`, parent `C:\Windows\System32\svchost.exe`, user `NT AUTHORITY\SYSTEM`. No custom `.sdb` file in the command line.
+- First theory: the scheduled task `\Microsoft\Windows\Application Experience\SdbinstMergeDbTask`. **Disproved:** `Get-ScheduledTaskInfo` showed it had never run (LastRunTime 1999, result 267011, no next run).
+- Took the parent process ID (6084) from the alert. `tasklist /svc /fi "PID eq 6084"` showed the svchost hosts **PcaSvc** (Program Compatibility Assistant service). Confirmed source.
+
+**Side finding: 12-hour log gap.** No events from WS-FIN-01 between 22:32:56 on Dec 2 and 10:15:38 on Dec 3. The first event afterwards was 4616 "System time changed" (previousTime 22:33:09 ET, newTime 10:15:37 ET, changed by svchost). The host had been put to sleep, which froze the VM. Benign, confirmed by the user and by the logs.
+
+**Why the rule matters:** sdbinst can be abused to install a malicious compatibility database that loads malware (MITRE ATT&CK T1546.011, Application Shimming). The normal hourly run uses `-m -bg`; an attack would install a custom `.sdb` file.
+
+**Verdict:** Benign True Positive
+**Action:** Added exception rule 100103 (level 0, child of 92058) that matches image, command line, parent, and user together. The first version failed because Wazuh stores Windows paths with doubled backslashes; I fixed it with `\\+` (one or more). Verified: Sysmon showed sdbinst ran at 11:09:52 on Dec 3, and no 92058 alert was created. sdbinst with a `.sdb` file still alerts.
+**Lesson:** Finding *a* matching cause is not the same as finding *the* cause. I corrected my first theory when the evidence disagreed.
+
+---
+
+## Ticket 006: Unauthorized local admin account (full incident lifecycle)
+
+Simulated incident: I played the attacker, then investigated and responded.
+
+**Attack (2026-11-25)**
+| Time (ET) | Event | Wazuh alert | Level |
+|---|---|---|---|
+| 10:25:31 | 4720 – `analyst` created account `support01` | User account enabled or created | 8 |
+| 10:25:31 | 4732 – `support01` added to Users (automatic, 65 ms later) | Users Group Changed | 5 |
+| 10:29:59 | 4732 – `support01` added to Administrators (4.5 minutes later, so deliberate) | Administrators Group Changed | 12 |
+| 10:40–10:44 | 4625 – failed logons against `support01` | Logon Failure | 5 |
+
+**Detection (2026-11-26):** a 10-attempt brute-force simulation triggered correlation rule 60204 "Multiple Windows Logon Failures" (level 10), where single failures were only level 5.
+
+**Response (2026-11-27)**
+1. **Contain:** `net user support01 /active:no` (4725)
+2. **Collect evidence:** `net user support01` showed Account active: No, Account expires: Never, blank full name, member of Administrators and Users, and **Last logon: Never**, so the account was never used successfully.
+3. **Remove admin rights:** `net localgroup administrators support01 /delete` (4733, level 12)
+4. **Eradicate:** `net user support01 /delete` (4726, plus an automatic 4733 for Users)
+5. **Verify:** all four response events appeared in Wazuh, and `net user` no longer lists the account.
+
+**Impact:** a back door admin account was created but there is no evidence it was ever used.
+**Lessons:** subject vs. target fields; timing separates automatic from deliberate actions; disable before deleting to preserve evidence.
