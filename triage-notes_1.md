@@ -1,0 +1,241 @@
+# Triage Notes
+
+Alert investigations from my SOC lab, written the way I would document them in a ticketing system. Each one follows the same method:
+
+1. **What** fired? Read the rule and what it is designed to catch.
+2. **Who:** which user and host?
+3. **When:** timestamp, and does it line up with other activity?
+4. **Where:** file paths, registry keys, network addresses.
+5. **How:** process, parent process, command line, signature.
+6. **So what:** verdict (True Positive / False Positive / Benign True Positive) and next action.
+
+**Verdict definitions I use**
+- **True Positive:** the rule caught what it was meant to catch, and the activity is malicious.
+- **Benign True Positive:** the rule caught what it was meant to catch, but the activity is authorized or normal.
+- **False Positive:** the rule fired on activity it was not meant to catch, so the rule needs tuning.
+
+---
+
+## Ticket 001: PowerShell created an "executable" in a Windows folder
+
+| Field | Value |
+|---|---|
+| Rule | 92205 – Powershell process created an executable file in Windows root folder |
+| Level | 9 (medium) |
+| Host | WS-FIN-01 (10.0.50.20) |
+| Time | 2026-11-18 10:50:27 ET (15:50:27 UTC) |
+
+**Evidence**
+- Process: `powershell.exe`
+- User: `NT AUTHORITY\SYSTEM`
+- File created: `C:\Windows\SystemTemp\PSScriptPolicyTest_wka5ym0r.mcb.ps1`
+
+**Analysis**
+- The user was **SYSTEM**, not my interactive account, so this came from a Windows service, not from a person typing commands.
+- The timestamp matches the moment I restarted the Wazuh agent service (`Restart-Service WazuhSvc`) during authorized configuration. The agent runs as SYSTEM.
+- `PSScriptPolicyTest_*.ps1` files are created automatically when PowerShell starts, to test script-execution policy. This is well-known, harmless behavior.
+- The rule treats any `.ps1` file as an executable, which makes it broader than its intent (catching malware dropped into Windows folders).
+
+**Verdict:** False Positive
+**Action:** Closed. Recommend tuning rule 92205 to exclude `PSScriptPolicyTest_*.ps1` files.
+**Lesson:** Every field must fit the story. My first assumption ("I ran it") was contradicted by the user field (SYSTEM), and checking it led to the real cause.
+
+---
+
+## Ticket 002: 24 new services created in the registry
+
+| Field | Value |
+|---|---|
+| Rule | 92307 – Evidence of new service creation found in registry |
+| Level | 3 (low) |
+| Count | 24 alerts |
+| Host | WS-FIN-01 (10.0.50.20) |
+| Time | 2026-11-19 11:04:42 ET |
+
+**Evidence**
+- Registry path: `HKLM\System\CurrentControlSet\Services\<name>_634424\ImagePath`
+- Every service name ended with the same suffix, `_634424` (examples: `WpnUserService_634424`, `UnistoreSvc_634424`, `UserDataSvc_634424`).
+- Every ImagePath pointed to the genuine `C:\Windows\System32\svchost.exe`.
+- On the endpoint, `Get-Service -Name "*_634424"` returned exactly 24 services, all with standard Windows display names (Clipboard, Push Notifications, Contact Data, and others). 5 were running and 19 stopped.
+- I confirmed I had logged on to WS-FIN-01 at about 11:04 AM.
+
+**Analysis**
+- These are Windows **per-user services**. Windows creates a copy of them for each logon session and adds a session suffix to the name.
+- Creating services is a known persistence technique (MITRE ATT&CK T1543.003), so the rule is useful. In this case, the names, paths, and timing all match a normal logon.
+
+**Verdict:** Benign True Positive (the rule worked as designed, and the activity is expected)
+**Action:** Closed. No tuning needed.
+
+---
+
+## Ticket 003: "Suspicious Process – taskhost.exe" (high severity)
+
+| Field | Value |
+|---|---|
+| Rule | 61634 – Sysmon - Suspicious Process - taskhost.exe |
+| Level | 12 (high) |
+| MITRE ATT&CK | T1055 – Process Injection |
+| Host | WS-FIN-01 (10.0.50.20) |
+| Time | 2026-11-19 11:04:44 ET (2 seconds after my logon) |
+
+**Evidence**
+- Image: `C:\Windows\System32\backgroundTaskHost.exe`
+- Command line: `"C:\WINDOWS\system32\backgroundTaskHost.exe" -ServerName:App.AppX...` (a standard Windows Store-app background task)
+- User: `WS-FIN-01\analyst`
+- Parent image: `-` (not captured by Sysmon)
+- Signature (`Get-AuthenticodeSignature`): **Valid**, signed by Microsoft Windows
+
+**Rule analysis** (read from `/var/ossec/ruleset/rules/0595-win-sysmon_rules.xml`)
+- Rule 61634 has a single condition: the process image **contains** the text `taskhost.exe`. It does not check the folder or the full file name.
+- `backgroundTaskHost.exe` contains that text, so it matched even though it is a different program.
+- Child rule 61635 (level 0) cancels the alert when the parent is `services.exe` or `svchost.exe`. Because Sysmon did not record a parent, the exception could not apply and the alert stayed at level 12.
+
+**Rule intent**
+The description, the MITRE tag (process injection), and the exception rule together show that the rule is meant to catch the real `taskhost.exe` launched by an unusual parent. That is not what happened here.
+
+**Verdict:** False Positive
+**Action:** Closed.
+**Recommendation:** Change rule 61634 to match the exact file name at the end of the path, for example `\\System32\\taskhostw?\.exe$`, so `backgroundTaskHost.exe` no longer matches, while a real taskhost with a bad parent, or a fake taskhost in the wrong folder, is still detected.
+
+---
+
+## Practice scenario: masquerading (written exercise)
+
+**Scenario:** Rule 92205 fires again, but this time the user is `WS-FIN-01\analyst`, the process is `powershell.exe`, and the file is `C:\Windows\svch0st.exe`.
+
+**Red flags**
+- `svch0st` uses a zero instead of the letter "o", imitating the real `svchost.exe` (MITRE ATT&CK T1036, Masquerading).
+- The real `svchost.exe` lives only in `C:\Windows\System32\`, not in `C:\Windows\`.
+- PowerShell dropping an `.exe` is a common malware delivery pattern.
+- The user is a normal interactive account, not a Windows service.
+
+**Likely verdict:** True Positive until proven otherwise.
+
+**Next steps**
+1. Check the process tree: what launched PowerShell (Sysmon Event 1 `ParentImage`) and with what command line? A parent of Word or Outlook suggests phishing.
+2. Check whether `svch0st.exe` actually ran (its own Sysmon Event 1).
+3. Check for network connections from it (Sysmon Event 3), which could indicate command-and-control.
+4. Look up the file hash on VirusTotal.
+5. Escalate to Tier 2 with the evidence and follow the playbook (host isolation is often next).
+6. Do not delete the file. It is evidence.
+
+---
+
+## Ticket 004: High-severity alert cluster during a lab session
+
+| Field | Value |
+|---|---|
+| Host | WS-FIN-01 (10.0.50.20) |
+| Time | 2026-11-26, 09:06 to 09:36 ET |
+| Alerts | 61632 (level 12), 92213 (level 15), 91823 (level 14), 60204 (level 10) |
+
+**Context gathered first:** the user (me) confirmed they connected remotely to the host from a Mac, started the lab at about 09:06, and ran a brute-force simulation at about 09:36. Nothing else was run.
+
+| Time | Rule | Alert | Evidence | Verdict |
+|---|---|---|---|---|
+| 09:06 | 61632 (12) | Suspicious process smss.exe | Matches a new logon session on WS-FIN-01 at the start of the lab. smss.exe (Session Manager) creates sessions. | Benign |
+| 09:18 | 92213 (15) | Executable dropped in folder commonly used by malware | File `__PSScriptPolicyTest_*.ps1` in the analyst Temp folder, created by `C:\Windows\System32\sdiagnhost.exe` (Windows troubleshooter host) as `analyst`. PowerShell creates this test file every time it starts. | Benign True Positive |
+| 09:18 | 91823 (14) | PowerShell "Invoke-Command" | No script path (code ran in memory), so I read `scriptBlockText`: Microsoft's troubleshooter wrapper that *restricts* Invoke-Expression, with a Microsoft help URL and no encoded commands or downloads. The rule matched the text `InvokeCommand` inside `$ExecutionContext.InvokeCommand`. | False Positive |
+| 09:36 | 60204 (10) | Multiple Windows logon failures | 10 failed logons against `support01`, generated on purpose as a brute-force simulation. | True Positive (authorized test) |
+
+**Action:** Closed. Recommend tuning rule 91823 so it does not fire on `$ExecutionContext.InvokeCommand`. Rule 92058 (Application Compatibility Database) was left open and resolved in Ticket 005.
+**Lesson:** sdiagnhost.exe is normally harmless, but it has been abused before (the 2022 "Follina" attack), so the deciding evidence was the script content, not the process name.
+
+---
+
+## Ticket 005: Rule 92058 "Application Compatibility Database launched" firing every hour
+
+| Field | Value |
+|---|---|
+| Rule | 92058 – Application Compatibility Database launched |
+| Level | 12 (high) |
+| Count | 14 alerts over 7 days, then 24 per day |
+| Host | WS-FIN-01 (10.0.50.20) |
+| Dates | 2026-11-25 to 2026-12-03 |
+
+**Evidence**
+- Alerts came exactly one hour apart, at the same second each time, so the activity was automated, not a person.
+- Image `C:\Windows\System32\sdbinst.exe`, command line `sdbinst.exe -m -bg`, parent `C:\Windows\System32\svchost.exe`, user `NT AUTHORITY\SYSTEM`. No custom `.sdb` file in the command line.
+- First theory: the scheduled task `\Microsoft\Windows\Application Experience\SdbinstMergeDbTask`. **Disproved:** `Get-ScheduledTaskInfo` showed it had never run (LastRunTime 1999, result 267011, no next run).
+- Took the parent process ID (6084) from the alert. `tasklist /svc /fi "PID eq 6084"` showed the svchost hosts **PcaSvc** (Program Compatibility Assistant service). Confirmed source.
+
+**Side finding: 12-hour log gap.** No events from WS-FIN-01 between 22:32:56 on Dec 2 and 10:15:38 on Dec 3. The first event afterwards was 4616 "System time changed" (previousTime 22:33:09 ET, newTime 10:15:37 ET, changed by svchost). The host had been put to sleep, which froze the VM. Benign, confirmed by the user and by the logs.
+
+**Why the rule matters:** sdbinst can be abused to install a malicious compatibility database that loads malware (MITRE ATT&CK T1546.011, Application Shimming). The normal hourly run uses `-m -bg`; an attack would install a custom `.sdb` file.
+
+**Verdict:** Benign True Positive
+**Action:** Added exception rule 100103 (level 0, child of 92058) that matches image, command line, parent, and user together. The first version failed because Wazuh stores Windows paths with doubled backslashes; I fixed it with `\\+` (one or more). Verified: Sysmon showed sdbinst ran at 11:09:52 on Dec 3, and no 92058 alert was created. sdbinst with a `.sdb` file still alerts.
+**Lesson:** Finding *a* matching cause is not the same as finding *the* cause. I corrected my first theory when the evidence disagreed.
+
+---
+
+## Ticket 006: Unauthorized local admin account (full incident lifecycle)
+
+Simulated incident: I played the attacker, then investigated and responded.
+
+**Attack (2026-11-25)**
+| Time (ET) | Event | Wazuh alert | Level |
+|---|---|---|---|
+| 10:25:31 | 4720 – `analyst` created account `support01` | User account enabled or created | 8 |
+| 10:25:31 | 4732 – `support01` added to Users (automatic, 65 ms later) | Users Group Changed | 5 |
+| 10:29:59 | 4732 – `support01` added to Administrators (4.5 minutes later, so deliberate) | Administrators Group Changed | 12 |
+| 10:40–10:44 | 4625 – failed logons against `support01` | Logon Failure | 5 |
+
+**Detection (2026-11-26):** a 10-attempt brute-force simulation triggered correlation rule 60204 "Multiple Windows Logon Failures" (level 10), where single failures were only level 5.
+
+**Response (2026-11-27)**
+1. **Contain:** `net user support01 /active:no` (4725)
+2. **Collect evidence:** `net user support01` showed Account active: No, Account expires: Never, blank full name, member of Administrators and Users, and **Last logon: Never**, so the account was never used successfully.
+3. **Remove admin rights:** `net localgroup administrators support01 /delete` (4733, level 12)
+4. **Eradicate:** `net user support01 /delete` (4726, plus an automatic 4733 for Users)
+5. **Verify:** all four response events appeared in Wazuh, and `net user` no longer lists the account.
+
+**Impact:** a back door admin account was created but there is no evidence it was ever used.
+**Lessons:** subject vs. target fields; timing separates automatic from deliberate actions; disable before deleting to preserve evidence.
+
+---
+
+## Ticket 007: Network password attack from an internal host, ending in a compromised account
+
+Simulated attack from `kali-01` (10.0.50.30) against `WS-FIN-01` (10.0.50.20) over SMB, run across four sessions.
+
+**1. Reconnaissance (2026-12-04)**
+- `nmap -Pn -p 135,139,445,3389 10.0.50.20` showed all four ports **filtered**: Windows Firewall silently dropped the scan.
+- Wazuh recorded nothing about the scan. Blocked connections are not logged by default and Sysmon only sees connections that happen, so **port scans are a blind spot** for endpoint logging.
+- To continue the exercise, I opened port 445 **only to Kali**: `New-NetFirewallRule ... -LocalPort 445 -RemoteAddress 10.0.50.30` (least privilege), and removed the rule at the end of each session.
+- NetExec's first connection leaked the OS build (26100), host name, SMB signing enabled, and SMBv1 disabled.
+- Login attempts first timed out. Windows 11 slows down failed SMB logins (about 2 seconds each, visible in the event timestamps), which is a defense against guessing. A longer client timeout (`--smb-timeout 10`) let the test complete.
+
+**2. Guessing account names (2026-12-04)**
+- 5 guesses against `finance01`, an account that does not exist.
+- Event 4625, **logon type 3** (network), source IP **10.0.50.30**, subStatus **0xC0000064** (user name does not exist).
+- The attacker saw the same `STATUS_LOGON_FAILURE` for every guess, but the defender can see the real reason.
+
+**3. Guessing a real account (2026-12-06)**
+| Time (ET) | Event | Detail |
+|---|---|---|
+| 10:21:09 | 4624, rule 92652 (level 6) | ANONYMOUS LOGON over NTLM, NetExec gathering host information |
+| 10:21:13–17 | 4625, rule 60122 (level 5) x3 | `analyst`, subStatus **0xC000006A** (real user, wrong password) |
+
+Same rule and level as the fake-user attempts, but much higher risk: the attacker had a valid admin username. No 4624 for `analyst` followed, so the attack failed.
+Search lesson: a search by event ID returned nothing, but a search by source IP found all events. When data should exist, check the search (filters, time range, spelling) and try another angle.
+
+**4. Compromise (2026-12-07)**
+- Created test account `hrlee` with the weak password `Welcome1`, which is on the attacker's list.
+- NetExec: 3 failures, then success (`[+]`, no `Pwn3d!` because hrlee is not an admin). The tool stopped at the first success.
+- The moment of compromise: **10:14:41, rule 92652 (level 6), "Successful Remote Logon, User: hrlee"**. On its own it looked routine, and its "possible pass-the-hash" description was wrong (a password was used).
+
+**5. Detection: correlation rule 100104 (2026-12-07, tuned 2026-12-10)**
+- First version: successful network logon (92652) after a failed logon (60122) from the **same IP** within 120 seconds, level 12. Fired at 10:33:49 on Dec 7.
+- Weakness: one typo followed by a correct password would trigger it.
+- Tuned to **3 failures within 60 seconds** (`frequency="3" timeframe="60"`) from the same IP.
+
+| Test | Activity | Result |
+|---|---|---|
+| Attack (Dec 10, 10:55) | 3 failures, then success | **100104, level 12**: "Logon success after failures: hrlee from 10.0.50.30" |
+| Typo (Dec 10, 11:01) | 1 failure, then success | Stayed at 92652, level 6. No false alarm. |
+
+**Verdict:** True Positive (authorized simulation).
+**Response:** deleted `hrlee`, removed the firewall rule, confirmed no successful logon for `analyst`.
+**Escalation note if real:** an internal host scanning and guessing passwords is likely already compromised, so identify and isolate 10.0.50.30 and look for activity from the compromised account.
+**Known limit:** a slow attacker (for example one guess every 5 minutes) stays under the threshold. That needs a separate rule over a longer window.
