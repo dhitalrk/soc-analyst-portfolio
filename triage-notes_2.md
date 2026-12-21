@@ -266,3 +266,36 @@ Search lesson: a search by event ID returned nothing, but a search by source IP 
 - "No evidence of activity" is itself a finding, but only after confirming logging was intact.
 - Always read the result line of a containment command. A mistyped username ("harlee") silently contains nothing.
 - The 100104 alert fired at the exact moment of compromise because it correlates the failures with the success. On their own the four underlying events were only levels 5, 5, 5, and 6.
+
+
+---
+
+## Ticket 009: Phishing email reported by user (fake overdue invoice)
+
+**Reported by:** rlee@acme-finance.com, forwarded to the SOC inbox ("is this real?").
+**Subject:** "Overdue Invoice #INV-80422 — service suspension in 24 hours"
+
+**Verdict:** Phishing (malicious). Confidence high.
+
+**Evidence**
+- **Sender is not the company.** From `accounts@acme-invoices.co` impersonates ACME but is not the real domain (`acme-finance.com`). Return-Path points to a Hostinger VPS (`vps-4471.hostinger-host.io`, 193.201.9.52), and Reply-To is a third domain (`secure-ap-review.info`). Three unrelated domains in one email.
+- **Authentication failed:** spf=softfail, dkim=none, dmarc=fail. A genuine sender would pass.
+- **Sent by a bulk script:** `X-Mailer: PHPMailer` from a VPS, not a corporate mail server.
+- **Malicious link:** displayed as an ACME page, but the real domain is **billing-portal.info** (`acme-finance.com` is a fake subdomain glued in front).
+- **Dangerous attachment:** `Invoice_80422.pdf.htm` uses a double extension. The real type is `.htm` (HTML), which can host a credential-stealing form or script, not a PDF.
+- **Social engineering:** manufactured urgency ("suspension in 24 hours," late fee, 14 days overdue).
+
+**Actions**
+- Did not open the attachment or visit the link (inspected text only).
+- Recommend blocking `acme-invoices.co`, `billing-portal.info`, `secure-ap-review.info`, and IP 193.201.9.52.
+- Search mail logs for other recipients; confirm rlee did not click the link or open the attachment.
+- Report the message to the email security platform and purge it from inboxes.
+
+**Method (phishing triage, 4 checks)**
+1. Headers: compare From / Return-Path / Reply-To domains, and read the SPF/DKIM/DMARC result.
+2. Links: find the real domain (last two labels before the first single "/"); watch for a trusted name used as a fake subdomain.
+3. Attachment: check the true file type (double extensions, HTML or script posing as a document); look up the hash on VirusTotal without uploading the file.
+4. Verdict and action: block the indicators, check who else got it, confirm the user didn't interact, report and purge.
+
+**Lesson:** a "not found" result on VirusTotal does not mean a file is safe; brand-new (zero-day) malware looks the same. Weigh it with the other evidence.
+
