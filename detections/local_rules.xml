@@ -38,4 +38,13 @@
     <description>Benign: Windows sdbinst -m -bg hourly run, suppressed</description>
   </rule>
 
+  <!-- 100104: correlation. Network logon success after 3+ failures from the same IP within 60 seconds (see Ticket 007). -->
+  <rule id="100104" level="12" frequency="3" timeframe="60">
+    <if_sid>92652</if_sid>
+    <if_matched_sid>60122</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <description>Logon success after failures: $(win.eventdata.targetUserName) from $(win.eventdata.ipAddress)</description>
+    <mitre><id>T1110.001</id></mitre>
+  </rule>
+
 </group>
