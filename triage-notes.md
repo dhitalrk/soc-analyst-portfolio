@@ -298,4 +298,39 @@ Search lesson: a search by event ID returned nothing, but a search by source IP 
 4. Verdict and action: block the indicators, check who else got it, confirm the user didn't interact, report and purge.
 
 **Lesson:** a "not found" result on VirusTotal does not mean a file is safe; brand-new (zero-day) malware looks the same. Weigh it with the other evidence.
+Ticket 010: Registry Run Key persistence, and a custom detection rule to catch it
 
+Technique: T1547.001 — Boot or Logon Autostart Execution: Registry Run Keys.
+
+Simulation (attacker): On WS-FIN-01 I added a current-user Run key with reg.exe: reg add "HKCU\...\CurrentVersion\Run" /v SecurityUpdate /d "powershell.exe -WindowStyle Hidden -Command calc.exe" /f A Run key runs its program at every logon, so this is persistence. calc.exe is a harmless stand-in for malware.
+
+Detection (built-in): Wazuh rule 92302 (level 6) fired: "Registry entry to be executed on next logon was modified using command line application reg.exe." Evidence from the alert:
+
+data.win.eventdata.targetObject: HKU\<SID>\...\CurrentVersion\Run\SecurityUpdate
+data.win.eventdata.details: powershell.exe -WindowStyle Hidden -Command calc.exe
+Event ID 13 (Sysmon registry value set), image reg.exe.
+
+Why level 6 is not enough: legitimate software writes Run keys too, so the base rule stays moderate and is easy to miss in a busy queue. The content is what makes this one malicious:
+
+An innocent name ("SecurityUpdate") hiding a command.
+A Run key launching PowerShell at all (normal entries point to an application's own .exe).
+-WindowStyle Hidden (runs invisibly).
+
+Custom rule 100105 (level 12): raises severity only when a Run-key value contains a suspicious command (PowerShell/cmd/hidden/encoded/script engines). A normal Run key pointing to a real .exe does not match.
+
+Debugging it (the real lesson): my first three versions did not fire. I was guessing the field group name (sysmon_event_13) and chaining options. Instead of iterating blindly, I pulled the raw event from /var/ossec/logs/alerts/alerts.json and read its actual fields:
+
+groups: ['sysmon', 'sysmon_eid13_detections', 'windows'] — the real group was sysmon_eid13_detections.
+Event ID 13, targetObject/details present, paths stored with doubled backslashes (so the path regex needs \\+).
+
+After setting if_group to the real group name, 100105 fired at level 12: "Suspicious Run key persistence: powershell.exe -WindowStyle Hidden -Command calc.exe."
+
+Verdict: True positive for the technique (benign true positive on the payload — calc.exe in the lab). A detection rule flags the suspicious behavior; the analyst judges the payload.
+
+Response: removed the Run key (reg delete ... /v SecurityUpdate /f).
+
+Lessons:
+
+Rules detect behavior (hidden PowerShell in a Run key), not whether the payload is malware.
+When a rule will not fire, read the raw event (alerts.json) for its true groups and fields instead of guessing.
+Wazuh stores Windows registry paths with doubled backslashes; full-path matches need \\+.
