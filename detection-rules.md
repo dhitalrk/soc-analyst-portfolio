@@ -1,6 +1,6 @@
 # Custom Detection Rules
 
-Rules I wrote for Wazuh on top of Sysmon process-creation events (Sysmon Event 1) and Windows logon events. The full XML is in [detections/local_rules.xml](detections/local_rules.xml).
+Rules I wrote for Wazuh on top of Sysmon events and Windows logon events. The full XML is in [detections/local_rules.xml](detections/local_rules.xml).
 
 | Rule | Level | Detects | MITRE ATT&CK | How I tested it |
 |---|---|---|---|---|
@@ -9,10 +9,11 @@ Rules I wrote for Wazuh on top of Sysmon process-creation events (Sysmon Event 1
 | 100102 | 12 | A program named like an Office app whose built-in name (`OriginalFileName`) is not an Office app (renamed tool) | T1036.003 Masquerading: Rename System Utilities | Ran the fake `winword.exe`. Alert: "winword.exe is really Cmd.Exe" |
 | 100103 | 0 | Exception that silences the normal hourly `sdbinst.exe -m -bg` run, while still alerting on sdbinst with a custom `.sdb` file | Tuning for T1546.011 | Confirmed in Sysmon that sdbinst ran, and that no 92058 alert was created |
 | 100104 | 12 | A successful network logon from an IP that had 3+ failed logons in the last 60 seconds (likely compromised account) | T1110.001 Brute Force: Password Guessing | From Kali: 3 failures then success fired the rule; 1 failure then success did not |
+| 100105 | 12 | A registry Run key whose value launches PowerShell, cmd, or another script engine / hidden command (suspicious persistence) | T1547.001 Registry Run Keys | Planted a Run key via reg.exe pointing to hidden PowerShell; it fired at level 12 while a normal Run key would not |
 
 ## How I build a rule
 
-1. **Start from a question**, for example: "Should Word ever start PowerShell?"
+1. **Start from a question**, for example: "Should a Run key ever launch hidden PowerShell?"
 2. **Match the end of the path exactly** (`\\name\.exe$`), not any text that contains the name, to avoid false matches.
 3. **Test the syntax before restarting:** `sudo /var/ossec/bin/wazuh-analysisd -t`
 4. **Restart and simulate** the behavior safely.
@@ -25,4 +26,6 @@ Rules I wrote for Wazuh on top of Sysmon process-creation events (Sysmon Event 1
 - **`OriginalFileName` is reliable for renamed Microsoft tools, but attacker-built malware can set its own.** Also check the folder, signature, and hash.
 - **Correlation rules connect low alerts into one high alert.** Four alerts at levels 5, 5, 5, and 6 became one level-12 alert at the moment of compromise.
 - **Test both ways.** A tuned rule must still catch the attack and must stay quiet on normal behavior (a single typo).
-- **Exceptions should be as narrow as possible.** Rule 100103 requires all four fields to match, so an attacker running the real sdbinst with their own file is still caught.
+- **Exceptions should be as narrow as possible.** Rule 100103 requires all four fields to match.
+- **Rules detect behavior, not intent.** Rule 100105 fires on hidden PowerShell in a Run key whether the payload is malware or (in the lab) calc.exe. The analyst judges the payload.
+- **When a rule will not fire, read the raw event instead of guessing.** Rule 100105 failed three times until I pulled the event from `alerts.json` and found its real group was `sysmon_eid13_detections`.
