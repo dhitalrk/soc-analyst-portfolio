@@ -47,4 +47,13 @@
     <mitre><id>T1110.001</id></mitre>
   </rule>
 
+  <!-- 100105: suspicious Run key persistence (see Ticket 010). Group name verified from alerts.json. -->
+  <rule id="100105" level="12">
+    <if_group>sysmon_eid13_detections</if_group>
+    <field name="win.eventdata.targetObject" type="pcre2">(?i)\\+CurrentVersion\\+Run\\+</field>
+    <field name="win.eventdata.details" type="pcre2">(?i)(powershell|pwsh|cmd\.exe|-enc|-nop|hidden|mshta|wscript|cscript|bitsadmin)</field>
+    <description>Suspicious Run key persistence: $(win.eventdata.details)</description>
+    <mitre><id>T1547.001</id></mitre>
+  </rule>
+
 </group>
