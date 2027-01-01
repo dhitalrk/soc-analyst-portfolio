@@ -335,3 +335,39 @@ After setting `if_group` to the real group name, 100105 fired at level 12: "Susp
 - Rules detect behavior (hidden PowerShell in a Run key), not whether the payload is malware.
 - When a rule will not fire, read the raw event (alerts.json) for its true groups and fields instead of guessing.
 - Wazuh stores Windows registry paths with doubled backslashes; full-path matches need `\\+`.
+
+---
+
+## Ticket 011: SSH brute-force attack against the Linux SIEM server
+
+**Technique:** T1110.001 — Brute Force: Password Guessing (over SSH).
+
+**Target:** siem-01 (10.0.50.10), Ubuntu. SSH is the most-attacked service on the internet, so it is a realistic target. Wazuh monitors siem-01's own logs through the local agent (000), reading `/var/log/auth.log`.
+
+**Simulation (attacker, from kali-01 10.0.50.30):**
+- First run: `hydra -l analyst -P sshpw.txt ssh://10.0.50.10 -t 4` — 6 wrong passwords against the valid user `analyst`.
+- Second run: 14 wrong passwords, to cross the correlation threshold.
+
+**Detection:**
+| Rule | Level | Meaning |
+|---|---|---|
+| 5760 | 5 | sshd: authentication failed (one failure, from the SSH service) |
+| 5503 | 5 | PAM: user login failed (the same failure, seen by the PAM auth layer) |
+| 5763 | 10 | sshd: brute force trying to get access to the system |
+| 2502 | 10 | syslog: user missed the password more than one time |
+
+Key observations:
+- Each failed login produced two level-5 alerts (sshd rule 5760 and PAM rule 5503) — two layers logging the same event.
+- The first run (6 failures) produced only level-5 alerts. The brute-force correlation rule did not fire because the burst was below the threshold (about 8 failures in a short window from one source).
+- The second run (14 failures) crossed the threshold, and Wazuh's built-in correlation raised level-10 alerts 5763 and 2502. These ship with Wazuh; no custom rule was needed.
+
+**Was it successful?** Searched `data.srcip:10.0.50.30 AND rule.id:5715` (5715 = sshd authentication success). **No results**, so no login succeeded. This was an attempted brute force, not a compromise. (A successful login would have appeared as rule 5715 from the same IP.)
+
+**Verdict:** True positive, attempted SSH brute force, failed.
+
+**Response / hardening (if real and external):** block the source IP at the firewall; disable SSH password authentication and require SSH keys (which makes password guessing pointless); deploy fail2ban to auto-block repeat offenders; ensure root login over SSH is disabled.
+
+**Lessons:**
+- Linux detection mirrors Windows: auth.log ≈ Security log, `data.srcip` ≈ `data.win.eventdata.ipAddress`, 5760 ≈ 4625, 5763 ≈ 60204, 5715 ≈ 4624. The skills transfer; only the field and rule names change.
+- Correlation thresholds matter: a small burst stays as low individual alerts; the attack only stands out once it crosses the threshold.
+- Always check for a success event after a burst of failures — that is what separates an attempt from a compromise.
